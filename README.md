@@ -50,3 +50,9 @@ zip -qry Komoriuta-Reader.ipa Payload
 
 - VOICEVOX の音声を使う場合は、各キャラクターの利用規約に従ってください（音声を公開する場合はクレジット表記が必要です）。
 - 本の内容は端末内で OCR され、VOICEVOX エンジンにだけ送られます。
+
+## ライセンス
+
+[MIT License](LICENSE)
+
+VOICEVOX・Kavita はそれぞれの作者のソフトウェアで、このリポジトリには含まれていません。
