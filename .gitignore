@@ -1,0 +1,17 @@
+# 個人用ビルド設定（チームID・自宅サーバーのURLなど）
+Support/Local.xcconfig
+
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcscmblueprint
+
+# 成果物
+*.ipa
+Payload/
+Tools/icon/out/
+
+# macOS
+.DS_Store

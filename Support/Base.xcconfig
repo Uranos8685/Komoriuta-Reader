@@ -1,0 +1,8 @@
+// 共通のビルド設定。個人の値は Support/Local.xcconfig（gitには入れない）に書きます。
+// 例は Support/Local.xcconfig.example を参照。
+
+DEVELOPMENT_TEAM =
+KY_DEFAULT_SERVER_URL =
+KY_DEFAULT_VOICEVOX_URL =
+
+#include? "Local.xcconfig"

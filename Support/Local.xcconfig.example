@@ -1,0 +1,9 @@
+// このファイルを Local.xcconfig にコピーして、自分の環境に合わせて書き換えてください。
+// xcconfig では // がコメント扱いになるので、URLの // は /$()/ と書きます。
+
+// Xcodeで署名するときのチームID（atvloadly等で再署名するだけなら空でOK）
+DEVELOPMENT_TEAM =
+
+// 設定画面の初期値（アプリの設定画面からも変更できます）
+KY_DEFAULT_SERVER_URL = https:/$()/kavita.example.com
+KY_DEFAULT_VOICEVOX_URL = http:/$()/192.168.1.10:50021
