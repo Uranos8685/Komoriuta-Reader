@@ -236,6 +236,8 @@ struct PlayerView: View {
     @StateObject private var session: ReaderSession
     @State private var dim = false
     @State private var now = Date()
+    /// 本文エリアにフォーカスがあるとき、リモコンの左右で前後の文へ
+    @FocusState private var readingFocused: Bool
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     init(chapterID: Int, seriesID: Int, fromStart: Bool = false) {
@@ -255,7 +257,7 @@ struct PlayerView: View {
             } else {
                 VStack(spacing: 28) {
                     header
-                    pageText
+                    readingArea
                     if !session.status.isEmpty { Text(session.status).foregroundStyle(.orange) }
                     controls
                 }
@@ -283,10 +285,49 @@ struct PlayerView: View {
         HStack {
             Text(session.title).font(.headline).lineLimit(1)
             Spacer()
+            if readingFocused {
+                Text("◀ ▶ 前後の文へ　▼ 操作ボタン　").font(.caption).foregroundStyle(Color(white: 0.3))
+            }
             if let (i, n) = session.queuePosition { Text("\(i) / \(n)冊目　").foregroundStyle(.secondary) }
             Text("ページ \(session.page + 1) / \(max(session.pageCount, 1))")
         }
         .foregroundStyle(Color(white: 0.5))
+    }
+
+    /// 左にページ画像、右に文章。左右ボタンで前後の文、下ボタンで操作ボタンへ。
+    private var readingArea: some View {
+        HStack(alignment: .center, spacing: 48) {
+            pageImageView
+            pageText
+        }
+        .frame(maxHeight: .infinity)
+        .focusable()
+        .focused($readingFocused)
+        .onMoveCommand { dir in
+            switch dir {
+            case .left: session.skip(-1)
+            case .right: session.skip(1)
+            default: break
+            }
+        }
+        .defaultFocus($readingFocused, true)
+    }
+
+    private var pageImageView: some View {
+        Group {
+            if let img = session.pageImage {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .opacity(0.6)   // 白い紙面がまぶしくないよう控えめに
+            } else {
+                RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.08))
+                    .aspectRatio(0.7, contentMode: .fit)
+            }
+        }
+        .frame(maxWidth: 620, maxHeight: .infinity)
+        .animation(.easeInOut(duration: 0.4), value: session.pageImage)
     }
 
     /// ページの文章。読み上げ中の文を明るくし、自動でスクロール。
@@ -309,7 +350,7 @@ struct PlayerView: View {
                 .padding(.vertical, 20)
             }
             .focusable(false)
-            .frame(maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: session.sentenceIndex) { _, i in
                 withAnimation(.easeInOut(duration: 0.6)) { proxy.scrollTo(i, anchor: .center) }
             }

@@ -6,6 +6,8 @@ import AVFoundation
 protocol SpeechEngine: AnyObject {
     func speak(_ text: String, volume: Float) async throws
     func prefetch(_ texts: [String])
+    /// これ以外の、まだ終わっていない合成を取り消す
+    func keepOnly(_ texts: [String])
     func stop()
 }
 
@@ -52,6 +54,7 @@ final class AppleSpeechEngine: NSObject, SpeechEngine, @preconcurrency AVSpeechS
     }
 
     func prefetch(_ texts: [String]) {}
+    func keepOnly(_ texts: [String]) {}
 
     func stop() {
         synth.stopSpeaking(at: .immediate)
@@ -115,12 +118,21 @@ enum VoicevoxAPI {
 @MainActor
 final class VoicevoxSpeechEngine: NSObject, SpeechEngine, AVAudioPlayerDelegate {
     private var cache: [String: Task<Data, Error>] = [:]
+    /// 合成が終わったもの（取り消さずに残す）
+    private var ready: Set<String> = []
     private var order: [String] = []
     private var player: AVAudioPlayer?
     private var waiter: Waiter?
 
+    /// 声や速さを変えたら別の音声になるよう、設定もキーに含める
+    private func key(_ text: String) -> String {
+        let s = AppSettings.shared
+        return "\(s.voicevoxSpeaker)|\(s.speed)|\(s.intonation)|\(s.pause)|\(s.voicevoxVolume)|\(text)"
+    }
+
     private func audio(for text: String) -> Task<Data, Error> {
-        if let t = cache[text] { return t }
+        let k = key(text)
+        if let t = cache[k] { return t }
         let s = AppSettings.shared
         let (sp, speed, inton, pause, vol) = (s.voicevoxSpeaker, s.speed, s.intonation, s.pause, s.voicevoxVolume)
         let base = try? VoicevoxAPI.base()
@@ -128,13 +140,25 @@ final class VoicevoxSpeechEngine: NSObject, SpeechEngine, AVAudioPlayerDelegate 
             guard let base else { throw KavitaError.badURL }
             return try await VoicevoxAPI.synthesize(base: base, text, speaker: sp, speed: speed, intonation: inton, pause: pause, volume: vol)
         }
-        cache[text] = t
-        order.append(text)
-        if order.count > 12 { cache[order.removeFirst()] = nil }
+        cache[k] = t
+        order.append(k)
+        if order.count > 16 { let old = order.removeFirst(); cache[old] = nil; ready.remove(old) }
+        Task { [weak self] in
+            if (try? await t.value) != nil, self?.cache[k] != nil { self?.ready.insert(k) }
+        }
         return t
     }
 
     func prefetch(_ texts: [String]) { for t in texts { _ = audio(for: t) } }
+
+    func keepOnly(_ texts: [String]) {
+        let keep = Set(texts.map(key))
+        for (k, t) in cache where !keep.contains(k) && !ready.contains(k) {
+            t.cancel()
+            cache[k] = nil
+            order.removeAll { $0 == k }
+        }
+    }
 
     func speak(_ text: String, volume: Float) async throws {
         let data = try await audio(for: text).value

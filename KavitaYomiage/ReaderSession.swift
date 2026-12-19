@@ -1,5 +1,7 @@
 import Foundation
 import SwiftUI
+import UIKit
+import ImageIO
 import MediaPlayer
 
 /// どこまで読んだか（文単位）を端末内に保存
@@ -29,6 +31,23 @@ enum SleepTimerOption: Hashable {
     static let all: [SleepTimerOption] = [.off, .minutes(15), .minutes(30), .minutes(45), .minutes(60), .minutes(90), .endOfChapter]
 }
 
+/// 1ページぶんの読み込み結果（画面表示用の画像と、OCRした文）
+struct PageResult: @unchecked Sendable {
+    let sentences: [String]
+    let image: CGImage?
+
+    /// 表示用に縮小した画像を作る（メインスレッド外で）
+    static func thumbnail(_ data: Data, maxPixel: Int = 1800) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+}
+
 @MainActor
 final class ReaderSession: ObservableObject {
     // 表示用
@@ -39,6 +58,8 @@ final class ReaderSession: ObservableObject {
     @Published var currentSentence = ""
     /// いまのページの全文（画面表示用）
     @Published var pageSentences: [String] = []
+    /// いまのページの画像（画面表示用）
+    @Published var pageImage: UIImage?
     /// プレイリスト再生中なら「何冊目 / 全何冊」
     @Published var queuePosition: (Int, Int)?
     @Published var isPlaying = false
@@ -53,8 +74,11 @@ final class ReaderSession: ObservableObject {
     private var queueIndex = 0
     private var info: KChapterInfo?
     private var sentences: [Int: [String]] = [:]
-    private var ocrTasks: [Int: Task<[String], Error>] = [:]
+    private var images: [Int: UIImage] = [:]
+    private var ocrTasks: [Int: Task<PageResult, Error>] = [:]
     private var loop: Task<Void, Never>?
+    /// スキップ連打のあと、少し待ってから読み上げを再開するためのタスク
+    private var resumeTask: Task<Void, Never>?
     private var engine: SpeechEngine?
     private var lastSyncedPage = -1
     private let fadeSeconds: Double = 60
@@ -125,9 +149,9 @@ final class ReaderSession: ObservableObject {
     func toggle() { isPlaying ? pause() : play() }
 
     func play() {
-        guard info != nil, loop == nil else { return }
+        guard info != nil, loop == nil, resumeTask == nil else { return }
         try? AVAudioSession.sharedInstance().setActive(true)
-        engine = AppSettings.shared.engine == .voicevox ? VoicevoxSpeechEngine() : AppleSpeechEngine()
+        prepareEngine()
         isPlaying = true
         UIApplication.shared.isIdleTimerDisabled = true
         if case .minutes(let m) = sleepOption, sleepEnd == nil { sleepEnd = Date().addingTimeInterval(Double(m) * 60) }
@@ -135,18 +159,29 @@ final class ReaderSession: ObservableObject {
         updateNowPlaying()
     }
 
+    /// 合成済み音声のキャッシュを生かすため、エンジンは種類が変わったときだけ作り直す
+    private func prepareEngine() {
+        let wantVoicevox = AppSettings.shared.engine == .voicevox
+        if wantVoicevox, engine is VoicevoxSpeechEngine { return }
+        if !wantVoicevox, engine is AppleSpeechEngine { return }
+        engine = wantVoicevox ? VoicevoxSpeechEngine() : AppleSpeechEngine()
+    }
+
     func pause() {
+        resumeTask?.cancel(); resumeTask = nil
         loop?.cancel(); loop = nil
-        engine?.stop(); engine = nil
+        engine?.stop()
         isPlaying = false
         UIApplication.shared.isIdleTimerDisabled = false
         saveProgress(force: true)
         updateNowPlaying()
     }
 
+    /// 前後の文へ。読み上げ中なら、連打が止まってから0.3秒後に新しい位置から読み始める。
     func skip(_ delta: Int) {
         let wasPlaying = isPlaying
-        if wasPlaying { pause() }
+        loop?.cancel(); loop = nil
+        engine?.stop()
         var s = sentenceIndex + delta
         if s < 0 {
             if page > 0 { page -= 1; s = max(0, (sentences[page]?.count ?? 1) - 1) } else { s = 0 }
@@ -156,8 +191,22 @@ final class ReaderSession: ObservableObject {
         sentenceIndex = s
         currentSentence = sentences[page]?[safe: s] ?? ""
         pageSentences = sentences[page] ?? []
+        pageImage = images[page]
         saveProgress(force: false)
-        if wasPlaying { play() }
+        guard wasPlaying else { return }
+        // 行き先の文の音声をすぐ作り始め、通り過ぎた文の合成は取り消す
+        if let list = sentences[page] {
+            let want = Array(list.dropFirst(s).prefix(4))
+            engine?.keepOnly(want + list.dropFirst(max(0, s - 1)).prefix(1))
+            engine?.prefetch(want)
+        }
+        resumeTask?.cancel()
+        resumeTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            self.resumeTask = nil
+            self.loop = Task { await self.runLoop() }
+        }
     }
 
     func setSleep(_ option: SleepTimerOption) {
@@ -172,6 +221,7 @@ final class ReaderSession: ObservableObject {
 
             guard let list = await sentencesFor(page) else { return }
             if pageSentences != list { pageSentences = list }
+            if pageImage !== images[page] { pageImage = images[page] }
             prefetchAhead(list)
 
             if sentenceIndex >= list.count {
@@ -200,6 +250,7 @@ final class ReaderSession: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
+                if Task.isCancelled { return }   // スキップで止めた場合
                 status = "読み上げエラー: \(error.localizedDescription)"
                 if AppSettings.shared.engine == .voicevox, !(engine is AppleSpeechEngine) {
                     status += "（Apple標準の声に切り替えます）"
@@ -216,8 +267,8 @@ final class ReaderSession: ObservableObject {
 
     private func switchTo(chapter: Int) {
         chapterID = chapter
-        sentences.removeAll(); ocrTasks.values.forEach { $0.cancel() }; ocrTasks.removeAll()
-        page = 0; sentenceIndex = 0; pageSentences = []; currentSentence = ""
+        sentences.removeAll(); images.removeAll(); ocrTasks.values.forEach { $0.cancel() }; ocrTasks.removeAll()
+        page = 0; sentenceIndex = 0; pageSentences = []; pageImage = nil; currentSentence = ""
     }
 
     private func moveQueue(to index: Int) {
@@ -256,12 +307,15 @@ final class ReaderSession: ObservableObject {
 
     // MARK: OCR（数ページ先まで先読み）
 
-    private func ocrTask(_ p: Int) -> Task<[String], Error> {
+    private func ocrTask(_ p: Int) -> Task<PageResult, Error> {
         if let t = ocrTasks[p] { return t }
         let id = chapterID, m = mode
         let t = Task.detached(priority: .userInitiated) {
             let data = try await KavitaClient.shared.pageImage(chapterID: id, page: p)
-            return try await TextExtractor.sentences(from: data, mode: m)
+            // 表示用は縮小しておく（メモリ節約）
+            let image = PageResult.thumbnail(data)
+            let list = try await TextExtractor.sentences(from: data, mode: m)
+            return PageResult(sentences: list, image: image)
         }
         ocrTasks[p] = t
         return t
@@ -271,11 +325,13 @@ final class ReaderSession: ObservableObject {
         if let s = sentences[p] { return s }
         if sentences.isEmpty { status = "文字を読み取り中…" }
         do {
-            let s = try await ocrTask(p).value
+            let r = try await ocrTask(p).value
+            let s = r.sentences
             sentences[p] = s
+            images[p] = r.image.map { UIImage(cgImage: $0) }
             if status == "文字を読み取り中…" { status = "" }
             // 古いページは捨てる
-            for k in sentences.keys where k < p - 2 { sentences[k] = nil; ocrTasks[k] = nil }
+            for k in sentences.keys where k < p - 2 { sentences[k] = nil; images[k] = nil; ocrTasks[k] = nil }
             return s
         } catch is CancellationError {
             return nil
